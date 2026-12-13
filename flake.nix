@@ -13,7 +13,7 @@
           python = pkgs.python3Packages;
           app = python.buildPythonApplication {
             pname = "novel-translator";
-            version = "0.2.0";
+            version = "0.3.0";
             src = self;
             pyproject = true;
             build-system = [ python.setuptools ];

@@ -262,7 +262,7 @@ def _generic(doc, url):
 HTML_ADAPTERS = [_narou, _generic]
 
 
-def _html(source):
+def _html(source, fetched_url=""):
     if source.count("<") > 200_000:
         raise ValueError("Забагато елементів HTML. Поділіть документ на частини.")
     parser = html.HTMLParser(no_network=True, remove_comments=True, encoding="utf-8")
@@ -270,7 +270,20 @@ def _html(source):
         doc = html.document_fromstring(source.encode("utf-8"), parser=parser)
     except etree.ParserError:
         return {"paragraphs": [], "warnings": ["HTML не вдалося розібрати."]}
-    url = _source_url(doc, source)
+    if fetched_url:
+        title = (_text(doc, "//title", "//h1") + " " + _text(doc, "//h1")).strip().casefold()
+        restricted = doc.xpath(
+            "//form[.//input[translate(@type,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')='password']]"
+            " | //*[@id='challenge-form' or @id='age-verification' or @id='age-gate' or @id='paywall']"
+        )
+        markers = r"just a moment|access denied|sign in|log in|age verification|verify your age|subscription required|captcha|ログイン|年齢確認|アクセス制限|заходьте в акаунт|підтвердження віку"
+        paid = re.search(r"""["']isAccessibleForFree["']\s*:\s*(?:false|["']false["'])""", source, re.I)
+        rules = " ".join(doc.xpath('//meta[translate(@name,"ROBOTS","robots")="robots"]/@content'))
+        if restricted or re.search(markers, title) or paid:
+            raise ValueError("Сторінка вимагає входу, підписки або підтвердження доступу.")
+        if re.search(r"\b(noai|noarchive)\b", rules, re.I):
+            raise ValueError("Сторінка забороняє збереження або використання для ШІ.")
+    url = fetched_url or _source_url(doc, source)
     _clean(doc)
     for adapter in HTML_ADAPTERS:
         item = adapter(doc, url)
@@ -343,15 +356,19 @@ def _structured(source):
                    source_url=_url(entry.get("source_url", "")), work_title=entry.get("work_title", default))
 
 
-def _parse(name, raw):
+def _parse(name, raw, *, fetched_url="", http_charset=""):
     ext = PurePosixPath(name).suffix.lower()
     is_html = ext in {".html", ".htm", ".xhtml"}
     digest = hashlib.sha256(raw).hexdigest()
-    source = _decode(raw, is_html)
+    codec = {"shift_jis": "cp932", "shift-jis": "cp932", "sjis": "cp932",
+             "windows-31j": "cp932", "cp932": "cp932", "euc-jp": "euc_jp",
+             "euc_jp": "euc_jp"}.get(http_charset.lower())
+    has_bom = raw.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff"))
+    source = raw.decode(codec) if codec and not has_bom else _decode(raw, is_html)
     if "\0" in source:
         raise ValueError("Файл містить двійкові дані.")
     if is_html:
-        items = [_html(source)]
+        items = [_html(source, fetched_url)]
     elif ext == ".json":
         items = _structured(source)
     else:
@@ -371,6 +388,18 @@ def _parse(name, raw):
         item.setdefault("source_url", "")
         item.setdefault("work_title", "")
         yield item
+
+
+def parse_web_html(url, raw, charset=""):
+    """Reuse offline extraction after the network boundary validates the response."""
+    try:
+        record = next(_parse("Вебсторінка.html", raw, fetched_url=url, http_charset=charset))
+    except (UnicodeError, etree.Error) as exc:
+        raise ValueError("Не вдалося розібрати кодування або HTML вебсторінки.") from exc
+    if record.get("is_info") or not any(p["kind"] == "body" for p in record["paragraphs"]):
+        raise ValueError("За посиланням не знайдено відкритого тексту розділу. Спробуйте точне посилання або локальний HTML.")
+    record["source_name"] = url
+    return record
 
 
 def _zip(path):

@@ -133,6 +133,25 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(w.selected(), [])
         self.assertFalse(w.create_packet.isEnabled())
 
+    def test_url_import_uses_explicit_dialog_and_existing_preview_worker(self):
+        w = self.win
+        pid = self.db.create_project({"title": "Тест URL"})
+        w.reload_projects(pid)
+        with patch.object(ui.QInputDialog, "getText", return_value=("https://fiction.example/story", False)):
+            with patch.object(w, "start_import") as start:
+                w.import_url()
+                start.assert_not_called()
+        with patch.object(ui.QInputDialog, "getText", return_value=(" https://fiction.example/story ", True)):
+            with patch.object(w, "start_import") as start:
+                w.import_url()
+                start.assert_called_once_with("https://fiction.example/story", online=True)
+        with patch.object(ui, "read_url", return_value=[{"title": "Лист"}]) as fetch:
+            worker = ui.Reader("https://fiction.example/story", w, online=True)
+            worker.run()
+        fetch.assert_called_once_with("https://fiction.example/story")
+        self.assertEqual(worker.records, [{"title": "Лист"}])
+        self.assertEqual(self.db.list_chapters(pid), [])  # preview worker does not save
+
     @patch("novel_translator.ui.confirm", return_value=True)
     def test_widget_workflow(self, _confirm):
         pid = self.fixture()

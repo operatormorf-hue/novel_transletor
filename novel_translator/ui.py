@@ -20,6 +20,7 @@ from .ui_qt import (
 from .engine import Store
 from .engine_protocol import CATEGORIES, STATUSES, TASKS, new_file, response_data, write_package
 from .ingest import read_sources
+from .remote import read_url
 from .ui_dialogs import (
     ROLE, KINDS, ParagraphDialog, ProjectDialog, SourcesDialog, add_buttons, button,
     cell, confirm, guard, label, report, row, spin, table, text_box, view_text,
@@ -87,15 +88,16 @@ def get_target(parent, caption, base, suffix):
 
 class Reader(QThread):
     """Parsing archives must not block interaction or touch the SQLite connection."""
-    def __init__(self, path, parent):
+    def __init__(self, path, parent, *, online=False):
         super().__init__(parent)
         self.path = path
+        self.online = online
         self.records = []
         self.error = ""
 
     def run(self):
         try:
-            self.records = read_sources(self.path)
+            self.records = read_url(self.path) if self.online else read_sources(self.path)
         except Exception as exc:
             self.error = str(exc) or type(exc).__name__
 
@@ -358,7 +360,8 @@ class Window(QMainWindow):
         self.find_body.returnPressed.connect(self.apply_search)
         self.find_body.textChanged.connect(lambda s: self.apply_search() if not s else None)
         layout.addLayout(row(button("Імпорт файлу…", self.import_files, True),
-                             button("Папка…", lambda: self.import_files(True)), self.search,
+                             button("Папка…", lambda: self.import_files(True)),
+                             button("З посилання…", self.import_url), self.search,
                              self.status_filter, self.find_body, button("Знайти", self.apply_search)))
         self.range_input = QLineEdit()
         self.range_input.setPlaceholderText("1–10, 14")
@@ -649,12 +652,26 @@ class Window(QMainWindow):
                 self, "Відкрити оригінал", "", "Матеріали (*.html *.htm *.xhtml *.zip *.txt *.md *.markdown *.json);;Усі файли (*)")
         if not path:
             return
-        self.reader = Reader(Path(path), self)
+        self.start_import(Path(path))
+
+    @guard
+    def import_url(self):
+        if not self.pid or self.reader:
+            return self.notify("Спочатку створіть проєкт або зачекайте завершення імпорту.")
+        url, accepted = QInputDialog.getText(
+            self, "Імпорт із посилання",
+            "Вставте HTTPS-посилання на один відкритий розділ.\n"
+            "Використовуйте лише сайти, які дозволяють таке завантаження. Narō та Nocturne: локальний HTML.")
+        if accepted and url.strip():
+            self.start_import(url.strip(), online=True)
+
+    def start_import(self, source, *, online=False):
+        self.reader = Reader(source, self, online=online)
         self.reader.finished.connect(self.review_sources)
         self.centralWidget().setEnabled(False)
         for shortcut in self.shortcuts:
             shortcut.setEnabled(False)
-        self.statusBar().showMessage("Локальне читання та очищення…")
+        self.statusBar().showMessage("Отримання HTTPS і розбір HTML…" if online else "Локальне читання та очищення…")
         self.reader.start()
 
     @guard
