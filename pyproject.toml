@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "novel-translator"
+version = "0.1.0"
+description = "Локальний робочий простір для літературного перекладу"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["lxml>=5", "jsonschema>=4.18"]
+
+[project.optional-dependencies]
+gui = ["PySide6-Essentials>=6.7,<7"]
+
+[project.scripts]
+novel-translator = "novel_translator.ui:main"
+
+[tool.setuptools.packages.find]
+include = ["novel_translator*"]

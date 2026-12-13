@@ -1,0 +1,25 @@
+name: Linux tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install application with Qt
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install '.[gui]'
+      - name: Run tests
+        run: .venv/bin/python -m unittest discover -s tests -v
+      - name: Launch desktop entry point headlessly
+        run: .venv/bin/novel-translator --smoke-test --db "$RUNNER_TEMP/novel-smoke.sqlite3"
