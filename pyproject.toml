@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "novel-translator"
-version = "0.1.0"
+version = "0.2.0"
 description = "Локальний робочий простір для літературного перекладу"
 readme = "README.md"
 requires-python = ">=3.11"

@@ -86,6 +86,53 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(w.selected(), [])
         self.assertEqual(w.paras.rowCount(), 0)
 
+    def test_ranges(self):
+        self.assertEqual(ui.parse_ranges("1–3, 5, 3-4, 8", range(1, 9)), {1, 2, 3, 4, 5, 8})
+        for spec in ("", "1,", "x", "1-9999999999", "1-2", "4—3", "0"):
+            with self.assertRaises(ValueError, msg=spec):
+                ui.parse_ranges(spec, [1, 3, 4])
+
+    def test_persistent_selection_and_two_output_paths(self):
+        pid = self.fixture()
+        w = self.win
+        w.clear_selection()
+        self.assertEqual(w.selected(), [])
+        w.status_filter.setCurrentIndex(w.status_filter.findData("pending"))
+        w.search.setText("1")
+        w.add_visible()
+        self.assertEqual(w.selected(), [1])
+        w.search.setText("2")
+        self.assertEqual(w.selected(), [1])
+        self.assertIn("приховано: 1", w.selection_note.text())
+        w.add_visible()
+        self.assertEqual(w.selected(), [1, 2])
+        w.search.clear()
+        w.chapters.item(0, 0).setCheckState(ui.Qt.CheckState.Unchecked)
+        self.assertEqual(w.selected(), [2])
+        w.range_input.setText("1–2, 2")
+        w.add_range()
+        w.refresh()
+        self.assertEqual(w.selected(), [1, 2])
+        w.goto(w.PACK)
+        self.assertFalse(w.create_packet.isEnabled())
+        self.assertIn("1–2", w.pack_selection.text())
+        with patch.object(ui, "get_target", return_value=self.root / "original.txt"):
+            w.save_selection()
+        self.assertIsNone(w.last_packet)
+        self.assertEqual((self.root / "original.txt").read_text(), self.db.selection_text(pid, [1, 2]))
+        self.assertFalse(w.mark_button.isEnabled())
+        w.task.setCurrentIndex(w.task.findData("translate"))
+        self.assertTrue(w.create_packet.isEnabled())
+        with patch.object(ui, "get_target", return_value=self.root / "both.zip"):
+            w.create_packet.click()
+        self.assertEqual(self.messages, [])
+        self.assertEqual(json.loads(w.last_packet["manifest.json"])["chapters"], [1, 2])
+        self.assertTrue(all(c["status"] == "Очищений" for c in self.db.list_chapters(pid)))
+        w.reload_projects(self.db.create_project({"title": "Новий проєкт"}))
+        self.assertEqual(w.checked, set())
+        self.assertEqual(w.selected(), [])
+        self.assertFalse(w.create_packet.isEnabled())
+
     @patch("novel_translator.ui.confirm", return_value=True)
     def test_widget_workflow(self, _confirm):
         pid = self.fixture()
@@ -109,6 +156,17 @@ class DesktopTest(unittest.TestCase):
         w.response_editor.insertPlainText(" ")
         self.assertFalse(w.apply_button.isEnabled())
         w.preview_response()
+        w.apply_button.click()
+        self.assertFalse(self.db.knowledge(pid))
+        w.goto(w.PACK)
+        w.task.setCurrentIndex(w.task.findData("analyze"))
+        with patch.object(ui, "get_target", return_value=self.root / "analysis.zip"):
+            w.make_package()
+        data = synthetic_response(json.loads(w.last_packet["manifest.json"]), json.loads(w.last_packet["chapters.json"]))
+        w.goto(w.RESPONSE)
+        w.response_editor.setPlainText(json.dumps(data, ensure_ascii=False))
+        w.preview_response()
+        self.assertTrue(w.apply_button.isEnabled(), self.messages)
         w.apply_button.click()
         self.assertEqual(len(self.db.knowledge(pid)), 3, self.messages)
         w.goto(w.KNOWLEDGE)

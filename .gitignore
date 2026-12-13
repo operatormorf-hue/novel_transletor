@@ -19,3 +19,4 @@ result
 # Demo artifacts and machine-specific state.
 demo-package.*
 demo-response.json
+demo-analysis.*

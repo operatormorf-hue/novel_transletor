@@ -40,10 +40,10 @@ class TestEngine(unittest.TestCase):
 
     def answer(self):
         return dict(package_id=self.packet(), translations=[
-            dict(id=ident,text=text) for ident,text in zip(self.ids(),['Ранкова станція 2.','Розділ 1.'])])
+            dict(id=ident,text=text) for ident,text in zip([1,2],['Ранкова станція 2.','Розділ 1.'])])
 
     def fact(self, n=1, uk='станція'):
-        return dict(category='term',original='駅',uk=uk,chapter=n,evidence=[self.ids(n)[0]])
+        return dict(category='term',original='駅',uk=uk,chapter=n,evidence=[1])
 
     def test_duplicate_gap_order_and_manual_placeholder(self):
         result = self.s.import_chapters(self.p,[record(5),record(1),record(20)|dict(paragraphs=record(2)['paragraphs']),
@@ -73,7 +73,7 @@ class TestEngine(unittest.TestCase):
         for task in ('analyze','entities','knowledge','age'):
             packet = self.packet(task=task)
             with self.assertRaises(ValueError):
-                self.s.apply(self.p,dict(package_id=packet,translations=[dict(id=self.ids()[0],text='тест')]))
+                self.s.apply(self.p,dict(package_id=packet,translations=[dict(id=1,text='тест')]))
         self.s.update_project(self.p,self.allowed|dict(age_evidence='  '))
         self.assertTrue(self.s.eligibility(self.p,1))
         self.allow()
@@ -89,7 +89,7 @@ class TestEngine(unittest.TestCase):
                 self.s.build_package(self.p,[1,2],**limit)
         files = self.s.build_package(self.p,[1,2])
         manifest = json.loads(files['manifest.json'])
-        self.assertEqual(len(files),9)
+        self.assertEqual(set(files),{'instructions.md','chapters.json','style.md','response_schema.json','manifest.json'})
         for k,h in manifest['sha256'].items():
             self.assertEqual(h,sha(files[k]))
         for fmt in ('dir','zip','md'):
@@ -124,9 +124,9 @@ class TestEngine(unittest.TestCase):
         response = self.answer()
         response['translations'].pop()
         response['translations'][0]['text'] = '日本 3'
-        response['issues'] = [dict(id=self.ids()[0],message='Перевірити.')]
         self.assertTrue(self.s.preview(self.p,response)['warnings'])
         self.s.apply(self.p,response)
+        self.s.apply(self.p,dict(package_id=self.packet(task='compare'),issues=[dict(id=1,message='Перевірити.')]))
         qa = self.s.qa(self.p,1)
         self.assertEqual({i['severity'] for i in qa},{'warning','error','review'})
         self.assertIn('числа',str(qa))
@@ -136,9 +136,10 @@ class TestEngine(unittest.TestCase):
         self.s.save_translation(self.p,1,{self.ids()[0]:'Станція 2.'})
         packet = self.s.build_package(self.p,[1],task='fix')
         data = json.loads(packet['chapters.json'])[0]
-        self.assertEqual([p['id'] for p in data['paragraphs']],[self.ids()[1]])
+        self.assertEqual([p['id'] for p in data['paragraphs']],[1])
+        self.assertEqual(data['problems'][0]['id'],1)
         self.s.apply(self.p,dict(package_id=json.loads(packet['manifest.json'])['package_id'],
-                                 translations=[dict(id=self.ids()[1],text='Розділ 1.')]))
+                                 translations=[dict(id=1,text='Розділ 1.')]))
         self.assertFalse(self.s.qa(self.p,1))
         self.assertGreaterEqual(len(self.s.history(self.p,1)),4)
 
@@ -159,10 +160,10 @@ class TestEngine(unittest.TestCase):
 
     def test_explicit_approval_temporal_context_and_undo(self):
         self.allow()
-        a = self.answer() | dict(knowledge=[self.fact()])
+        a = dict(package_id=self.packet(task='knowledge'),knowledge=[self.fact()])
         key = self.s.apply(self.p,a)
         self.assertEqual(self.s.apply(self.p,a),key)
-        self.assertEqual(self.s.build_package(self.p,[2])['glossary.json'],'[]')
+        self.assertNotIn('glossary.json',self.s.build_package(self.p,[2]))
         self.s.approve(self.p,self.s.knowledge(self.p)[0]['id'])
         future = dict(package_id=self.packet([3],'knowledge'),knowledge=[self.fact(3,'вокзал')])
         self.assertIn('Суперечність',str(self.s.preview(self.p,future)))
@@ -191,22 +192,23 @@ class TestEngine(unittest.TestCase):
 
     def test_response_zip_and_isolation(self):
         self.allow()
-        a = self.answer()
+        a = dict(package_id=self.packet(task='analyze'),summaries=[dict(chapter=1,text='Подорож')])
         path = self.folder/'answer.zip'
         with ZipFile(path,'w') as z:
-            z.writestr('translation.json',json.dumps(a))
+            z.writestr('summary.json',json.dumps(a))
             z.writestr('knowledge_update.json',json.dumps(dict(package_id=a['package_id'],knowledge=[self.fact()])))
         p2 = self.s.create_project(dict(title='Інший проєкт'))
         with self.assertRaises(ValueError):
             self.s.apply(p2,path)
         self.s.apply(self.p,path)
-        self.s.reject(self.p,self.s.knowledge(self.p)[0]['id'])
+        for f in self.s.knowledge(self.p):
+            self.s.reject(self.p,f['id'])
         self.assertFalse(self.s.knowledge(self.p))
         self.assertIn('Відхилено',str(self.s.facts_history(self.p)))
         self.assertEqual(self.s.search(p2,'朝'),[])
         for member in ('../translation.json','review.json'):
             with ZipFile(path,'w') as z:
-                z.writestr('translation.json',json.dumps(a))
+                z.writestr('summary.json',json.dumps(a))
                 z.writestr(member,'{')
             with self.assertRaises(ValueError):
                 self.s.apply(self.p,path)
@@ -279,6 +281,90 @@ class TestEngine(unittest.TestCase):
         reopened = Store(file)
         self.assertEqual(reopened.search('first','весна'),[])
         reopened.close()
+
+    def test_task_contracts_and_private_ids(self):
+        self.allow()
+        for task, fields in dict(translate=['translations'],edit=['translations'],fix=['translations'],
+                                 compare=['issues','reviews'],analyze=['knowledge','summaries'],
+                                 entities=['knowledge'],knowledge=['knowledge'],age=['knowledge']).items():
+            with self.subTest(task=task):
+                files = self.s.build_package(self.p,[3,1],task)
+                manifest = json.loads(files['manifest.json'])
+                self.assertEqual(manifest['schema_version'],2)
+                self.assertEqual(manifest['chapters'],[1,3])
+                self.assertNotIn(self.p, str(files))
+                for ident in self.ids(1)+self.ids(3):
+                    self.assertNotIn(ident,str(files))
+                schema = json.loads(files['response_schema.json'])
+                self.assertEqual(set(schema['properties']),set(fields)|{'package_id'})
+                data = json.loads(files['chapters.json'])
+                paras = [p for c in data for p in c['paragraphs']]
+                self.assertEqual([p['id'] for p in paras],[1,2,3,4])
+                for p in paras:
+                    self.assertEqual('translation' in p,task in ('compare','edit','fix'))
+                self.s.mark_sent(self.p,files)
+                denied = {'issues':[dict(id=1,message='Помилка')]} if task != 'compare' else {'knowledge':[self.fact()]}
+                with self.assertRaises(ValueError):
+                    self.s.apply(self.p,dict(package_id=manifest['package_id'],**denied))
+
+    def test_multi_chapter_mapping_and_staleness(self):
+        self.allow()
+        self.s.import_chapters(self.p,[record(10)])
+        packet = self.packet([10,2])
+        answer = dict(package_id=packet,translations=[dict(id=i,text=str(i)) for i in range(1,5)])
+        for bad in [0,-1,5,'1',1.0,True,self.ids(2)[0]]:
+            with self.subTest(ref=bad), self.assertRaises(ValueError):
+                self.s.apply(self.p,dict(package_id=packet,translations=[dict(id=bad,text='Х')]))
+        before = self.ids(2) + self.ids(10)
+        self.s.apply(self.p,answer)
+        self.assertTrue(self.s.preview(self.p,answer)['duplicate'])
+        self.assertEqual(before,self.ids(2)+self.ids(10))
+        self.assertEqual([p['translation'] for p in self.s.chapter(self.p,10)['paragraphs']],['3','4'])
+        self.s.undo(self.p)
+        self.s.save_translation(self.p,10,{self.ids(10)[0]:'ручний переклад'})
+        with self.assertRaises(ValueError):
+            self.s.apply(self.p,answer)
+        self.assertFalse(self.s.chapter(self.p,2)['paragraphs'][0]['translation'])
+
+    def test_multi_chapter_evidence_and_reviews(self):
+        self.allow()
+        packet = self.packet([1,3],'entities')
+        for invalid in [self.fact()|dict(evidence=[3]),self.fact()|dict(category='place'),
+                        self.fact()|dict(chapter=2),self.fact()|dict(evidence=[5])]:
+            with self.assertRaises(ValueError):
+                self.s.apply(self.p,dict(package_id=packet,knowledge=[invalid]))
+        self.s.apply(self.p,dict(package_id=packet,knowledge=[self.fact(3)|dict(evidence=[2,3])]))
+        self.assertEqual(self.s.knowledge(self.p)[0]['evidence'],[self.ids(1)[1],self.ids(3)[0]])
+        review = dict(package_id=self.packet([1,3],'compare'),reviews=[dict(id=4,message='Уточнити')])
+        self.s.apply(self.p,review)
+        self.assertEqual(next(q for q in self.s.qa(self.p,3) if q['severity']=='review')['id'],self.ids(3)[1])
+
+    def test_legacy_packet_import(self):
+        self.allow()
+        ch = self.s.chapter(self.p,1)
+        pid = 'c'*32
+        legacy = dict(package_id=pid,schema_version=1,project_id=self.p,task='translate',sha256={},
+                      chapters={'1':dict(version=ch['version'],revision=ch['revision'],checksum=ch['checksum'],
+                                         content_sha256=ch['fingerprint'],ids=self.ids())})
+        with self.s.db:
+            self.s.db.execute('INSERT INTO packages VALUES(?,?,?)',(pid,self.p,json.dumps(legacy)))
+        self.s.mark_sent(self.p,{'manifest.json':json.dumps(legacy)})
+        with self.assertRaises(ValueError):
+            self.s.apply(self.p,dict(package_id=pid,translations=[dict(id=1,text='Х')]))
+        response = dict(package_id=pid,translations=[dict(id=self.ids()[1],text='З архіву')],
+                        knowledge=[self.fact()|dict(evidence=[self.ids()[0]])])
+        self.s.apply(self.p,response)
+        self.assertEqual(self.s.chapter(self.p,1)['paragraphs'][1]['translation'],'З архіву')
+        self.assertTrue(self.s.preview(self.p,response)['duplicate'])
+        self.assertTrue(self.s.knowledge(self.p))
+
+    def test_selection_no_side_effects(self):
+        before = self.s.db.total_changes
+        selected = self.s.selection_text(self.p,[3,1,1])
+        self.assertEqual(selected,'1. Глава 1\n\n朝の駅 2\n\n第1章\n\n3. Глава 3\n\n朝の駅 2\n\n第3章\n')
+        self.assertEqual(self.s.db.total_changes,before)
+        with self.assertRaises(ValueError):
+            self.s.selection_text(self.p,[])
 
     def test_scale(self):
         p = self.s.create_project(dict(title='Масштаб'))

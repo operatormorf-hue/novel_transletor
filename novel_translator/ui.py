@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left, bisect_right
 import json
 import os
+import re
 from pathlib import Path
 import sys
 
@@ -16,7 +18,7 @@ from .ui_qt import (
 )
 
 from .engine import Store
-from .engine_protocol import CATEGORIES, STATUSES, TASKS, response_data, write_package
+from .engine_protocol import CATEGORIES, STATUSES, TASKS, new_file, response_data, write_package
 from .ingest import read_sources
 from .ui_dialogs import (
     ROLE, KINDS, ParagraphDialog, ProjectDialog, SourcesDialog, add_buttons, button,
@@ -109,6 +111,26 @@ def numbers_text(numbers):
     return ", ".join(str(a) if a == b else f"{a}–{b}" for a, b in spans)
 
 
+def parse_ranges(text, available):
+    """Reject missing chapters rather than silently producing an incomplete draft."""
+    found = set()
+    available = sorted(set(available))
+    for part in re.split(r"[,;]", text):
+        match = re.fullmatch(r"\s*([0-9]{1,10})(?:\s*[-–—]\s*([0-9]{1,10}))?\s*", part)
+        if not match:
+            raise ValueError("Укажіть номери через кому, наприклад: 1–10, 14.")
+        start = int(match[1])
+        end = int(match[2] or start)
+        if not 1 <= start <= end:
+            raise ValueError("Потрібні додатні номери в порядку зростання, наприклад 1–10.")
+        # Search sorted imported numbers; never expand a user-provided interval.
+        left, right = bisect_left(available, start), bisect_right(available, end)
+        if right - left != end - start + 1:
+            raise ValueError(f"У вибірці {part.strip()} є неімпортовані номери. Вибір не змінено.")
+        found.update(available[left:right])
+    return found
+
+
 class Window(QMainWindow):
     LIBRARY, CHAPTERS, PACK, RESPONSE, KNOWLEDGE, QA, OUTPUT = range(7)
 
@@ -119,6 +141,7 @@ class Window(QMainWindow):
         self.reader = None
         self.loaded_response = None
         self.active_chapter = None
+        self.checked = set()
         self.setWindowTitle("Novel Translator")
         self.resize(1180, 770)
         self.setMinimumSize(900, 580)
@@ -211,7 +234,13 @@ class Window(QMainWindow):
                   "Ctrl+P   Конструктор пакета\nCtrl+O   Відповідь ШІ з файлу\n"
                   "Ctrl+E   Експорт\nCtrl+B   Резервна копія\nCtrl+1   Бібліотека\n"
                   "Ctrl+2   Розділи\n\nВиділення: Ctrl+клік, Shift+клік або Ctrl+A у таблиці. "
-                  "Пошук і фільтри скидають приховані виділення.")
+                  "Натисніть прапорець біля номера, щоб закріпити розділ у вибірці. "
+                  "Прапорці мають пріоритет над виділенням та зберігаються під час пошуку. "
+                  "«Додати» включає вказані номери з усього твору, навіть приховані. "
+                  "«Додати видимі» додає лише результат поточного фільтра. "
+                  "Для нової вибірки натисніть «Очистити». Під час зміни твору вибір скидається.\n\n"
+                  "У «Вибірка й завдання» можна зберегти чистий оригінал у TXT або "
+                  "підготувати один пакет з одним завданням на всі вибрані розділи.")
 
     @guard
     def new_project(self):
@@ -267,6 +296,9 @@ class Window(QMainWindow):
         self.mark_button.setEnabled(False)
         self.qa_report.clear()
         self.export_log.clear()
+        self.checked.clear()
+        self.range_input.clear()
+        self.task.setCurrentIndex(0)
         self.chapter_data = []
         self.populate_chapters([])
         self.fact_data = []
@@ -319,7 +351,8 @@ class Window(QMainWindow):
         self.search.setPlaceholderText("Номер або назва • Ctrl+F")
         self.find_body = QLineEdit()
         self.find_body.setPlaceholderText("Пошук у тексті • Enter")
-        self.status_filter = options({s: s for s in STATUSES}, "Усі статуси")
+        self.status_filter = options({"pending": "Ще не передані", **{s: s for s in STATUSES}}, "Усі статуси")
+        self.status_filter.setToolTip("«Ще не передані» охоплює статуси від «Імпортований» до «Готовий до перекладу».")
         self.search.textChanged.connect(self.filter_chapters)
         self.status_filter.currentIndexChanged.connect(self.filter_chapters)
         self.find_body.returnPressed.connect(self.apply_search)
@@ -327,9 +360,17 @@ class Window(QMainWindow):
         layout.addLayout(row(button("Імпорт файлу…", self.import_files, True),
                              button("Папка…", lambda: self.import_files(True)), self.search,
                              self.status_filter, self.find_body, button("Знайти", self.apply_search)))
+        self.range_input = QLineEdit()
+        self.range_input.setPlaceholderText("1–10, 14")
+        self.range_input.setMaxLength(4096)
+        self.range_input.returnPressed.connect(self.add_range)
+        layout.addLayout(row(label("Вибірка"), self.range_input,
+                             button("Додати", self.add_range), button("Додати видимі", self.add_visible),
+                             button("Очистити", self.clear_selection), button("Як вибрати?", self.show_help)))
         split = QSplitter(Qt.Orientation.Horizontal)
         self.chapters = table(["№", "Розділ", "Статус"], multi=True)
-        self.chapters.setColumnWidth(0, 64)
+        self.chapters.setColumnWidth(0, 88)
+        self.chapters.itemChanged.connect(self.check_chapter)
         self.chapters.setColumnWidth(2, 166)
         self.chapters.itemSelectionChanged.connect(self.on_selection)
         self.chapters.currentCellChanged.connect(lambda *_: self.show_chapter())
@@ -356,14 +397,56 @@ class Window(QMainWindow):
         self.status_set = options({s: s for s in STATUSES})
         layout.addLayout(row(self.selection_note, None, self.status_set, button("Змінити статус", self.change_status),
                              button("Перевірити", lambda: self.goto(self.QA)),
-                             button("До пакета →", lambda: self.goto(self.PACK), True)))
+                             button("Вибірка й завдання →", lambda: self.goto(self.PACK), True)))
 
     def focus_search(self):
         self.goto(self.CHAPTERS)
         self.search.setFocus()
         self.search.selectAll()
 
+    @guard
+    def add_range(self):
+        numbers = parse_ranges(self.range_input.text(), (c["number"] for c in self.chapter_data))
+        self.set_checked(self.checked | numbers)
+        self.range_input.clear()
+
+    def add_visible(self):
+        t = self.chapters
+        self.set_checked(self.checked | {t.item(i, 0).data(ROLE) for i in range(t.rowCount())
+                                         if not t.isRowHidden(i)})
+
+    def clear_selection(self):
+        self.chapters.clearSelection()
+        self.range_input.clear()
+        self.set_checked(set())
+
+    def set_checked(self, numbers):
+        self.checked = set(numbers)
+        t = self.chapters
+        blocked = t.blockSignals(True)
+        for i in range(t.rowCount()):
+            item = t.item(i, 0)
+            item.setCheckState(Qt.CheckState.Checked if item.data(ROLE) in self.checked
+                               else Qt.CheckState.Unchecked)
+        t.blockSignals(blocked)
+        self.on_selection()
+
+    def check_chapter(self, item):
+        if item.column() != 0:
+            return
+        n = item.data(ROLE)
+        if item.checkState() == Qt.CheckState.Checked:
+            self.checked.add(n)
+        else:
+            self.checked.discard(n)
+            if not self.checked:
+                self.chapters.clearSelection()
+        self.on_selection()
+
     def selected(self):
+        return sorted(self.checked) if self.checked else self.highlighted()
+
+    def highlighted(self):
         return sorted(self.chapters.item(i.row(), 0).data(ROLE)
                       for i in self.chapters.selectionModel().selectedRows()
                       if not self.chapters.isRowHidden(i.row()) and self.chapters.item(i.row(), 0))
@@ -380,8 +463,11 @@ class Window(QMainWindow):
         t.setSortingEnabled(False)
         t.clearSelection()
         t.setRowCount(len(self.chapter_data))
+        self.checked.intersection_update(c["number"] for c in self.chapter_data)
         for i, c in enumerate(self.chapter_data):
-            t.setItem(i, 0, cell(c["number"], c["number"]))
+            item = cell(c["number"], c["number"])
+            item.setCheckState(Qt.CheckState.Checked if c["number"] in self.checked else Qt.CheckState.Unchecked)
+            t.setItem(i, 0, item)
             t.setItem(i, 1, cell(("⚠ " if c.get("warnings") else "") + (c.get("title") or "Без назви")))
             t.setItem(i, 2, cell(c["status"]))
         t.setSortingEnabled(True)
@@ -393,6 +479,8 @@ class Window(QMainWindow):
             self.body_matches = set(self.store.search(self.pid, self.find_body.text().strip()))
         self.filter_chapters()
         desired = set(selection)
+        if self.checked and desired == self.checked:
+            desired = {min(desired)}
         from .ui_qt import QItemSelectionModel
         flags = QItemSelectionModel.SelectionFlag
         first = True
@@ -426,7 +514,8 @@ class Window(QMainWindow):
         for i in range(t.rowCount()):
             n = t.item(i, 0).data(ROLE)
             visible = ((not q or q in t.item(i, 1).text().casefold() or q == str(n))
-                       and (not status or t.item(i, 2).text() == status)
+                       and (not status or t.item(i, 2).text() == status
+                            or (status == "pending" and t.item(i, 2).text() in STATUSES[:4]))
                        and (getattr(self, "body_matches", None) is None or n in self.body_matches))
             t.setRowHidden(i, not visible)
             if not visible:
@@ -438,14 +527,19 @@ class Window(QMainWindow):
 
     def on_selection(self):
         nums = self.selected()
-        self.selection_note.setText(f"Вибрано: {len(nums)} із {self.chapters.rowCount()}")
+        t = self.chapters
+        hidden = sum(t.isRowHidden(i) and t.item(i, 0).data(ROLE) in self.checked
+                     for i in range(t.rowCount())) if self.checked else 0
+        mode = "Закріплено" if self.checked else "Виділено"
+        self.hidden_note = f" • приховано: {hidden}" if hidden else ""
+        self.selection_note.setText(f"{mode}: {len(nums)} із {t.rowCount()}" + self.hidden_note)
         self.show_chapter()
 
     @guard
     def show_chapter(self):
         t = self.chapters
         current = t.item(t.currentRow(), 0)
-        nums = self.selected()
+        nums = self.highlighted()
         n = current.data(ROLE) if current and current.data(ROLE) in nums else (nums[0] if nums else None)
         self.active_chapter = None
         self.paras.setRowCount(0)
@@ -493,6 +587,9 @@ class Window(QMainWindow):
             return
         r = d.record
         self.store.edit_chapter(self.pid, c["number"], r["title"], r["paragraphs"], new_number=r["number"])
+        if c["number"] in self.checked:
+            self.checked.remove(c["number"])
+            self.checked.add(r["number"])
         self.refresh([r["number"]])
 
     @guard
@@ -525,7 +622,7 @@ class Window(QMainWindow):
     def change_status(self):
         nums = self.require_selection()
         status = self.status_set.currentData()
-        if not confirm(self, f"Змінити статус {len(nums)} розд. на «{status}»? "
+        if not confirm(self, f"Змінити статус {len(nums)} розд. ({numbers_text(nums)[:180]}) на «{status}»? "
                        "Статус «Перевірений» означає вашу особисту змістову перевірку. "
                        "Зміна статусу нічого не публікує.", "Підтвердити"):
             return
@@ -592,11 +689,16 @@ class Window(QMainWindow):
             break
 
     def package_page(self):
-        layout = self.page("Пакет для ШІ")
-        layout.addWidget(label("Підготувати завдання", "heading"))
+        layout = self.page("Вибірка й завдання")
+        layout.addWidget(label("Вибрані розділи", "heading"))
         self.pack_selection = label("")
         layout.addWidget(self.pack_selection)
-        self.task = options(TASKS)
+        layout.addLayout(row(button("Змінити вибір", lambda: self.goto(self.CHAPTERS)),
+                             button("Зберегти оригінал у TXT…", self.save_selection),
+                             label("Без ШІ, інструкцій і зміни статусів.", "hint"), None))
+        layout.addSpacing(6)
+        layout.addWidget(label("Або підготувати одне завдання для ШІ", "brand"))
+        self.task = options(TASKS, "Виберіть завдання…")
         self.pack_format = options({"zip": "ZIP-архів", "md": "Один Markdown", "dir": "Окремі файли"})
         self.max_chapters = spin(10, 1, 100000)
         self.max_chars = spin(100000, 1, 100000000)
@@ -609,18 +711,34 @@ class Window(QMainWindow):
         layout.addWidget(self.access_note)
         self.mark_button = button("Позначити як переданий", self.mark_sent)
         self.mark_button.setEnabled(False)
-        layout.addLayout(row(button("Змінити вибір", lambda: self.goto(self.CHAPTERS)),
-                             button("Вік і права", lambda: self.edit_project(1)), None, self.mark_button,
-                             button("Створити пакет…", self.make_package, True)))
+        self.create_packet = button("Створити пакет…", self.make_package, True)
+        self.create_packet.setEnabled(False)
+        self.task.currentIndexChanged.connect(lambda _: self.create_packet.setEnabled(bool(self.task.currentData())))
+        layout.addLayout(row(button("Вік і права", lambda: self.edit_project(1)), None, self.mark_button,
+                             self.create_packet))
         self.package_log = text_box(readonly=True, hint="Тут з’являться шлях, склад пакета й інструкції.")
         layout.addWidget(self.package_log)
         layout.addWidget(label("Файли залишаються на комп’ютері. Завантажуйте пакет у вибраний чат "
                                "самостійно, лише якщо маєте право передавати матеріали.", "hint"))
 
     @guard
+    def save_selection(self):
+        numbers = self.require_selection()
+        path = get_target(self, "Зберегти оригінал", f"original-{numbers[0]}-{numbers[-1]}", "txt")
+        if path is not None:
+            text = self.store.selection_text(self.pid, numbers)
+            new_file(path, lambda target: target.write_text(text, encoding="utf-8"))
+            self.last_packet = None
+            self.mark_button.setEnabled(False)
+            self.package_log.setPlainText(f"Оригінал: {path}\nРозділи: {numbers_text(numbers)}")
+            self.notify("Вибірку збережено локально. Завдання не створено.")
+
+    @guard
     def make_package(self):
         numbers = self.require_selection()
         task, fmt = self.task.currentData(), self.pack_format.currentData()
+        if not task:
+            raise ValueError("Спершу виберіть завдання для всього пакета.")
         if fmt == "dir":
             path = QFileDialog.getExistingDirectory(self, "Виберіть порожню папку")
             if not path:
@@ -954,8 +1072,10 @@ class Window(QMainWindow):
         if not self.pid:
             return
         nums = self.selected()
-        summary = f"Вибрано: {len(nums)}   •   Розділи: {numbers_text(nums) or '—'}"
-        self.pack_selection.setText(summary[:260])
+        summary = f"Вибрано: {len(nums)}{self.hidden_note}   •   Розділи: {numbers_text(nums) or '—'}"
+        if len(summary) > 260:
+            summary = summary[:257] + "…"
+        self.pack_selection.setText(summary)
         self.export_selection.setText(summary[:260])
         self.qa_selection.setText(summary[:260])
         if index == self.PACK:

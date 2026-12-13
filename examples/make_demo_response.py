@@ -1,4 +1,4 @@
-"""Create a synthetic AI response for chapter 1 of synthetic_narou.zip only."""
+"""Підготувати синтетичну відповідь лише до тестового архіву synthetic_narou.zip."""
 
 import argparse
 import json
@@ -14,26 +14,44 @@ SAMPLES = {
 }
 
 
+CHAPTER_2 = {
+    "春は風の駅で、白い封筒を見つけた。": "Хару знайшла білий конверт на Станції Вітру.",
+    "「これは私への手紙だ」": "«Цей лист мені».",
+    "ここまで読んでくださり、ありがとうございました。": "Дякую, що прочитали до цього місця.",
+}
+
+
 def synthetic_response(manifest, chapters):
     """Never present example data as a translation of arbitrary user material."""
-    if (manifest.get("task") != "translate" or len(chapters) != 1 or
-            chapters[0].get("number") != 1):
-        raise ValueError("Вибери лише розділ №1 із синтетичного ZIP і завдання перекладу.")
-    paragraphs = chapters[0]["paragraphs"]
-    if [p["text"] for p in paragraphs] != list(SAMPLES):
-        raise ValueError("Цей підготовлений приклад працює лише з тестовим розділом.")
-    evidence = [paragraphs[1]["id"]]
-    return {
-        "package_id": manifest["package_id"],
-        "translations": [{"id": p["id"], "text": SAMPLES[p["text"]]} for p in paragraphs],
-        "knowledge": [
+    task = manifest.get("task")
+    numbers = [chapter.get("number") for chapter in chapters]
+    if (numbers not in ([1], [2], [1, 2]) or task not in ("translate", "analyze")
+            or task == "analyze" and numbers != [1]):
+        raise ValueError("Вибери тестові розділи 1–2 для перекладу або розділ 1 для аналізу.")
+    translations = []
+    evidence = []
+    for chapter in chapters:
+        paragraph_texts = SAMPLES if chapter["number"] == 1 else CHAPTER_2
+        paragraphs = chapter["paragraphs"]
+        if [p["text"] for p in paragraphs] != list(paragraph_texts):
+            raise ValueError("Цей приклад працює лише з тестовими розділами.")
+        translations += [{"id": p["id"], "text": paragraph_texts[p["text"]]} for p in paragraphs]
+        if chapter["number"] == 1:
+            evidence = [paragraphs[1]["id"]]
+    response = {"package_id": manifest["package_id"]}
+    if task == "translate":
+        response["translations"] = translations
+        if manifest.get("schema_version", 1) >= 2:
+            return response
+    if evidence:
+        response["knowledge"] = [
             {"category": "character", "original": "春", "uk": "Хару", "chapter": 1,
              "aliases": [], "details": {"actual_age": 25}, "evidence": evidence},
             {"category": "term", "original": "風の駅", "uk": "Станція Вітру", "chapter": 1,
              "aliases": [], "details": {}, "evidence": evidence},
-        ],
-        "summaries": [{"chapter": 1, "text": "Хару прибула на Станцію Вітру."}],
-    }
+        ]
+        response["summaries"] = [{"chapter": 1, "text": "Хару прибула на Станцію Вітру."}]
+    return response
 
 
 def load_part(archive, filename):
