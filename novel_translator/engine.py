@@ -284,6 +284,49 @@ class Store:
                         break
         return result
 
+    def delete_chapters(self, pid, numbers, *, backup_path):
+        """Remove the exact selection from one work, only after a verified snapshot."""
+        chosen = set(map(_number, numbers))
+        if not chosen:
+            raise ValueError('Виберіть хоча б один розділ.')
+        version = self.db.execute('PRAGMA data_version').fetchone()[0]
+        chapters = [self.chapter(pid, n) for n in sorted(chosen)]
+        removed_ids = {para['id'] for ch in chapters for para in ch['paragraphs']}
+        self.backup(backup_path)
+        counts = dict(deleted=len(chosen), packages=0, facts=0, age_reset=False)
+        with self._txn():
+            if self.db.execute('PRAGMA data_version').fetchone()[0] != version:
+                raise ValueError('Бібліотека змінилася в іншому вікні. Нічого не видалено; повторіть після перевірки.')
+            for row in self.db.execute('SELECT id,manifest FROM packages WHERE pid=?', (pid,)).fetchall():
+                if chosen.intersection(map(int, json.loads(row['manifest'])['chapters'])):
+                    self.db.execute('DELETE FROM packages WHERE id=? AND pid=?', (row['id'], pid))
+                    counts['packages'] += 1
+            for row in self.db.execute(
+                    "SELECT id,chapter,category,payload FROM facts WHERE pid=? AND state IN ('approved','pending')", (pid,)).fetchall():
+                fact = json.loads(row['payload'])
+                if row['chapter'] in chosen or removed_ids.intersection(fact.get('evidence', [])):
+                    self.db.execute("UPDATE facts SET state='stale' WHERE pid=? AND id=?", (pid, row['id']))
+                    counts['facts'] += 1
+                    if row['category'] == 'character' and fact.get('details', {}).get('age_scope') in (
+                            'main', 'romantic', 'intimate'):
+                        counts['age_reset'] = True
+            if counts['age_reset']:
+                project = self.project(pid)
+                project['age_ok'] = False
+                self.db.execute('UPDATE projects SET data=? WHERE pid=?', (self._project_data(project), pid))
+            deleted_keys = {str(n) for n in chosen}
+            for row in self.db.execute('SELECT id,prior FROM batches WHERE pid=?', (pid,)).fetchall():
+                prior = json.loads(row['prior'])
+                if deleted_keys.intersection(prior):
+                    kept = {key: value for key, value in prior.items() if key not in deleted_keys}
+                    self.db.execute('UPDATE batches SET prior=? WHERE pid=? AND id=?',
+                                    (dumps(kept), pid, row['id']))
+            params = [(pid, n) for n in chosen]
+            for table in ('search_idx', 'issues', 'transitions', 'chapters'):
+                self.db.executemany(f'DELETE FROM {table} WHERE pid=? AND n=?', params)
+            self._event(pid, f"Видалено розділи: {', '.join(map(str, sorted(chosen)))}.")
+        return counts
+
     def edit_chapter(self, pid, n, title, paragraphs, new_number=None):
         with self._txn():
             ch = self.chapter(pid,n)

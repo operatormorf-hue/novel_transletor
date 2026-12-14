@@ -133,6 +133,32 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(w.selected(), [])
         self.assertFalse(w.create_packet.isEnabled())
 
+    def test_delete_button_confirms_and_backs_up_the_whole_selection(self):
+        pid = self.fixture()
+        w = self.win
+        w.set_checked({1, 2})
+        w.search.setText("1")
+        self.assertTrue(w.delete_button.isEnabled())
+        backups = self.root / "backups"
+        with patch.object(ui, "confirm", return_value=False) as confirm:
+            w.delete_button.click()
+        self.assertIn("приховано: 1", confirm.call_args.args[1])
+        self.assertFalse(backups.exists())
+        self.assertEqual(len(self.db.list_chapters(pid)), 2)
+        with patch.object(ui, "confirm", return_value=True), patch.object(ui, "view_text") as result:
+            w.delete_button.click()
+        self.assertEqual(w.selected(), [])
+        self.assertFalse(w.delete_button.isEnabled())
+        self.assertEqual(self.db.list_chapters(pid), [])
+        self.assertTrue((self.root / "chapters.zip").exists())
+        copies = list(backups.glob("before-delete-*.sqlite3"))
+        self.assertEqual(len(copies), 1)
+        self.assertIn(str(copies[0]), result.call_args.args[2])
+        with ui.Store(copies[0]).db as copied:
+            self.assertEqual(copied.execute("SELECT count(*) FROM chapters").fetchone()[0], 2)
+        copied.close()
+        self.assertEqual(self.messages, [])
+
     def test_url_import_uses_explicit_dialog_and_existing_preview_worker(self):
         w = self.win
         pid = self.db.create_project({"title": "Тест URL"})

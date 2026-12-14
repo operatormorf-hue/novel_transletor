@@ -61,6 +61,55 @@ class TestEngine(unittest.TestCase):
         self.assertEqual(self.s.search(self.p,'夜'),[4])
         self.assertEqual(self.s.search(self.p,'の駅'),[1,2,3,5])
 
+    def test_delete_selected_chapters_backs_up_and_invalidates_dependencies(self):
+        self.allow()
+        self.s.edit_chapter(self.p, 1, 'Окремий розділ', self.s.chapter(self.p, 1)['paragraphs'])
+        mixed = self.packet([1, 2])
+        independent = self.packet([3])
+        knowledge = self.packet([1, 2], task='analyze')
+        self.s.apply(self.p, dict(package_id=knowledge, knowledge=[self.fact(n=2)]))
+        self.s.approve(self.p, self.s.knowledge(self.p)[0]['id'])
+        self.s.apply(self.p, dict(package_id=mixed, translations=[
+            dict(id=n, text=f'Переклад {n}') for n in range(1, 5)]))
+        other = self.s.create_project({'title': 'Інший твір'})
+        self.s.import_chapters(other, [record(1), record(2)])
+        copy = self.folder / 'before.sqlite3'
+        result = self.s.delete_chapters(self.p, [1, 1], backup_path=copy)
+        self.assertEqual(result, dict(deleted=1, packages=2, facts=1, age_reset=False))
+        self.assertEqual([c['number'] for c in self.s.list_chapters(self.p)], [2, 3])
+        self.assertEqual([c['number'] for c in self.s.list_chapters(other)], [1, 2])
+        self.assertEqual(self.s.search(self.p, 'Окремий розділ'), [])
+        self.assertFalse(self.s.history(self.p, 1))
+        self.assertFalse(self.s.knowledge(self.p))
+        self.s.undo(self.p)
+        self.assertEqual([c['number'] for c in self.s.list_chapters(self.p)], [2, 3])
+        self.assertEqual(self.s.chapter(self.p, 2)['paragraphs'][0]['translation'], '')
+        self.assertEqual(self.s.import_chapters(self.p, [record(1)])['added'], [1])
+        with self.assertRaises(ValueError):
+            self.s.preview(self.p, dict(package_id=mixed, translations=[dict(id=1, text='Стара відповідь')]))
+        self.assertFalse(self.s.preview(self.p, dict(package_id=independent, translations=[
+            dict(id=1, text='Нова відповідь')]))['duplicate'])
+        restored = Store(Store.restore(copy, self.folder/'recovered.sqlite3'))
+        try:
+            self.assertEqual(restored.chapter(self.p, 1)['paragraphs'][0]['translation'], 'Переклад 1')
+            self.assertTrue(restored.knowledge(self.p)[0]['approved'])
+        finally:
+            restored.close()
+
+    def test_delete_requires_entire_selection_and_backup_success(self):
+        path = self.folder / 'copy.sqlite3'
+        with self.assertRaises(ValueError):
+            self.s.delete_chapters(self.p, [1, 99], backup_path=path)
+        self.assertFalse(path.exists())
+        path.write_text('unchanged')
+        with self.assertRaises(ValueError):
+            self.s.delete_chapters(self.p, [1, 2], backup_path=path)
+        self.assertEqual(path.read_text(), 'unchanged')
+        self.assertEqual([c['number'] for c in self.s.list_chapters(self.p)], [1, 2, 3])
+        path = self.folder / 'bulk.sqlite3'
+        self.s.delete_chapters(self.p, [1, 3], backup_path=path)
+        self.assertEqual([c['number'] for c in self.s.list_chapters(self.p)], [2])
+
     def test_bad_import_rolls_back(self):
         with self.assertRaises(ValueError):
             self.s.import_chapters(self.p,[record(4),record(-1)])

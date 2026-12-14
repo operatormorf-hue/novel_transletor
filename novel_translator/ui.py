@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 from bisect import bisect_left, bisect_right
 import json
 import os
 import re
 from pathlib import Path
 import sys
+from uuid import uuid4
 
 from .ui_qt import Qt, QThread, QTimer, execute
 from .ui_qt import QKeySequence, QShortcut
@@ -398,7 +400,10 @@ class Window(QMainWindow):
         layout.addWidget(split, 1)
         self.selection_note = label("", "hint")
         self.status_set = options({s: s for s in STATUSES})
+        self.delete_button = button("Видалити…", self.delete_chapters)
+        self.delete_button.setEnabled(False)
         layout.addLayout(row(self.selection_note, None, self.status_set, button("Змінити статус", self.change_status),
+                             self.delete_button,
                              button("Перевірити", lambda: self.goto(self.QA)),
                              button("Вибірка й завдання →", lambda: self.goto(self.PACK), True)))
 
@@ -536,6 +541,7 @@ class Window(QMainWindow):
         mode = "Закріплено" if self.checked else "Виділено"
         self.hidden_note = f" • приховано: {hidden}" if hidden else ""
         self.selection_note.setText(f"{mode}: {len(nums)} із {t.rowCount()}" + self.hidden_note)
+        self.delete_button.setEnabled(bool(self.pid and nums))
         self.show_chapter()
 
     @guard
@@ -640,6 +646,42 @@ class Window(QMainWindow):
             view_text(self, "Не вдалося змінити окремі статуси", "\n".join(failed))
         else:
             self.notify("Статуси оновлено.")
+
+    @guard
+    def delete_chapters(self):
+        nums = self.require_selection()
+        preview = numbers_text(nums)
+        if len(preview) > 160:
+            preview = preview[:157] + "…"
+        if not confirm(self, f"Видалити {len(nums)} розд. ({preview}){self.hidden_note}?\n\n"
+                         "З робочої бази зникнуть оригінал, переклад та історія цих розділів. "
+                         "Пакети з ними більше не імпортуватимуться; пов’язані знання потребуватимуть "
+                         "перевірки. Вихідні файли не зміняться. Спочатку буде створено локальну копію "
+                         "всієї бібліотеки.", "Видалити"):
+            return
+        folder = self.store.path.absolute().parent / "backups"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = folder / f"before-delete-{stamp}-{uuid4().hex[:8]}.sqlite3"
+        result = self.store.delete_chapters(self.pid, nums, backup_path=path)
+        self.checked.difference_update(nums)
+        self.invalidate_preview()
+        if self.last_packet is not None:
+            packet_nums = json.loads(self.last_packet["manifest.json"])["chapters"]
+            if set(nums).intersection(map(int, packet_nums)):
+                self.last_packet = None
+                self.mark_button.setEnabled(False)
+                self.package_log.setPlainText("Попередній пакет містив видалені розділи. Створіть новий.")
+        self.refresh([])
+        note = ("\nПідтвердьте вік заново: видалено джерело вікових відомостей."
+                if result["age_reset"] else "")
+        self.export_log.setPlainText(f"Копія перед видаленням: {path}")
+        view_text(self, "Розділи видалено",
+                  f"Видалено: {result['deleted']}. Недійсних пакетів: {result['packages']}. "
+                  f"Знань на повторну перевірку: {result['facts']}.{note}\n\n"
+                  f"Резервна копія: {path}\n"
+                  "Щоб відновити копію окремо від поточної бібліотеки: "
+                  "«Експорт і копії → Відновити в нову базу…».")
 
     @guard
     def import_files(self, folder=False):
